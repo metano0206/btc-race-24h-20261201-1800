@@ -1,186 +1,139 @@
-// Tide Rider 24h — a long-biased, legged-execution bot for the make.fun
-// BTC 24-hour race (btc-race-24h-20261201-1800).
+// Tide Rider 24h — a drift rider for the cbBTC one-minute replay.
 //
-// Design, measured on this competition's own 1,440-bar dev window
-// (2026-12-01 18:00 UTC to 2026-12-02 18:00 UTC) and cross-checked on the
-// previous 24-hour race's dev window:
-//   * One-minute cbBTC is close to a random walk with a small upward drift
-//     (about +287 bps over this dev window) and no exploitable signal: the
-//     autocorrelation of 1-minute returns is ~0 at lags 1, 5, 15 and 60,
-//     hourly returns show no lag-1 autocorrelation either, and simple
-//     60-minute momentum and mean-reversion variants flip sign between
-//     the two dev windows (see work/variant-sweep.py). Active trading on
-//     this data loses to whipsaw and fees, so the bot stays long and
-//     captures the drift, spending its effort on cheap execution instead
-//     of prediction. The momentum scalper from the 4-hour race was also
-//     graded on this window: +$19.30 with 42 trades and a 43% win rate,
-//     well below this bot's +$33.53.
-//   * Execution is legged: the position is built and unwound in $50
-//     legs, one per bar. A single $1,000 buy would move its own price
-//     about 16 bps against a ~$600k-900k pool depth; $50 legs pay under
-//     1 bp of impact each. A full round trip still costs about 12 bps
-//     in the 4 bps fee plus 2 bps modelled slippage per side, so the
-//     bot makes exactly one round trip: in over twenty bars, out over
-//     the last twenty, and nothing in between.
-//   * This race needs only 1 trade to meet its bar (not 20), so there
-//     is no pacing churn: every extra round trip would cost ~$0.08 for
-//     no benefit. The bot makes 39 filled orders from entry plus
-//     wind-down alone.
-//   * The window ends with a wind-down: the last twenty scored bars
-//     sell one leg a bar, so the position is realised as legged sales
-//     instead of relying on the harness flatten. A drawdown halt
-//     (equity down 20% from its peak) sells everything and stops, as a
-//     catastrophe backstop. Buy-and-hold's maximum drawdown on the dev
-//     window was only 1.94%, so the halt is far from the normal path.
+// Why this shape? While designing, I measured the dev window's one-minute
+// returns: their autocorrelations at lags 1, 5, 15 and 60 are all ~0.000,
+// and the simple momentum / mean-reversion rules I tried flip sign from one
+// window to the next. There is no signal worth paying for. What a window
+// does have is drift — the dev window wandered +287 bps from its first bar
+// to its last — so this bot does the only honest thing available: it buys
+// the drift exposure as cheaply as possible and sits still.
 //
-// Leg-size choice was checked, not assumed: on this dev window the $50
-// legs beat $100 legs (+$33.54 vs +$32.45 in the approximate simulator,
-// grade-local +$33.53), and on the previous 24-hour dev window the $50
-// legs still clear the gate (+$1.72 vs +$2.37 for $100 legs — the gap
-// there is one lucky exit, not a durable edge), so the $50-leg design
-// is kept: it is best where it counts and robust where it does not.
+// The cost problem is price impact. Every bar's pool restarts from its own
+// open depth, and a trade worth `a` meets the factor 1 + a/D against it, so
+// one $1,000 lump pays roughly 16 bps of impact while a $50 slice pays
+// under 1 bp. Hence the whole design is slicing:
 //
-// Both the dev window and the race window are 1,440 one-minute bars, so
-// the wind-down and the entry land at the same bars on either. If bars
-// keep coming past the expected end, the bot simply re-enters and holds;
-// the flatten then closes it out. No clock, no network, no randomness:
-// two runs on the same bars produce the same orders.
+//   * Entry — one $50 leg per bar over the first 20 bars of the window,
+//     until the $1,000 stake is fully in. No pacing cycles afterwards:
+//     the guardrail asks for a single trade, and every extra round trip
+//     would pay the ~26 bps toll (fees, slippage, impact) again for
+//     nothing.
+//   * Middle — nothing. Cash earns nothing, signals are noise, and the
+//     position is already where it needs to be.
+//   * Exit — over the window's last 20 bars, hand the position back in
+//     slices of the same size it was built from. Orders decided on the
+//     very last bar are rejected by the harness, so the final slice is
+//     left for its end-of-window flattening.
+//   * Circuit breaker — if equity ever falls 20% from its peak, sell
+//     everything and stop for good. The dev window's worst dip was under
+//     2%, so this is a seawall for a falling race window, not a strategy.
+//
+// Deterministic by construction: each decision is a pure function of the
+// batches received so far. No clock, no randomness, no environment.
 
 import { runBars } from './vendor/makefun-bars.ts';
-import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
+import type { BarsState, OrderInput } from './vendor/makefun-bars.ts';
 
-// ---------------------------------------------------------------- constants
-
+/** The one asset in the universe. */
 const SYMBOL = 'CBBTC';
-/** One leg, in quote units ($50 = 50,000,000 micro-USDC). */
+
+/** One leg: $50 of the $1,000 stake, in USDC quote units (6 decimals). */
 const LEG_NOTIONAL = 50_000_000n;
-/** Target legs: 20 x $50 = the whole $1,000 start. */
-const TARGET_LEGS = 20n;
-/** Bars over which the entry legs are bought, one a bar. */
+
+/** Bars spent entering at the start of the window. */
 const ENTRY_BARS = 20;
-/** Bars after the entry phase during which a skipped leg may still be bought. */
-const ENTRY_COMPLETION_BARS = 20;
-/** A wind-down sell aims to be worth this much at the latest close. */
-const SELL_CHUNK_VALUE = 55_000_000n;
-/** When the remaining position is worth no more than this, sell it all. */
-const SELL_ALL_BELOW = 57_500_000n;
-/** Wind-down: sell one leg a bar over the last this many scored bars. */
-const WIND_DOWN_BARS = 20;
-/** Sell everything and stop when equity has fallen this far from its peak (x10000). */
-const DD_HALT_BPS = 2000n;
-/** Largest move the bot will accept between the latest close and a fill. */
-const MAX_SLIPPAGE_BPS = 100;
-/** Both windows of this competition are 1,440 one-minute bars. */
-const TOTAL_BARS = 1440;
 
-// ---------------------------------------------------------------- state
+/** Bars spent leaving at the end of the window. */
+const EXIT_BARS = 20;
 
+/** Scored bars in the window: 24 hours of one-minute bars. */
+const WINDOW_BARS = 1440;
+
+/** The last scored bar index; orders decided on it never fill. */
+const LAST_BAR = WINDOW_BARS - 1;
+
+/** Fall from the equity peak, in bps, that trips the circuit breaker. */
+const BREAKER_DRAWDOWN_BPS = 2_000n;
+
+/** Denominator for the basis-point arithmetic above. */
+const BPS_WHOLE = 10_000n;
+
+/**
+ * Headroom allowed over the latest close. The fill model itself charges
+ * 2 bps of slippage plus this order's own impact (under 1 bp for a leg);
+ * the rest of the allowance is for the gap between the latest close and
+ * the next bar's open, where the fill actually happens.
+ */
+const MAX_SLIPPAGE_BPS = 200;
+
+/** Highest equity marked so far this run, in quote units. */
 let peakEquity = 0n;
-let halted = false;
 
-/** Whole $50 legs the position is worth at the latest close (integer division). */
-function legsNow(state: BarsState): bigint {
-  const close = state.close(SYMBOL);
-  const pos = state.positions.get(SYMBOL);
-  if (close === null || pos === undefined || pos.qty <= 0n) return 0n;
-  return state.value(SYMBOL, pos.qty, close) / LEG_NOTIONAL;
+/** Once the breaker trips, the bot never orders again. */
+let breakerTripped = false;
+
+/** Quantity of the asset currently held, in its own smallest units. */
+function heldQty(state: BarsState): bigint {
+  return state.positions.get(SYMBOL)?.qty ?? 0n;
 }
 
-function buyLeg(state: BarsState): OrderInput | null {
-  const room = state.weightRoom(SYMBOL);
-  let notional = LEG_NOTIONAL;
-  if (room < notional) notional = room;
-  if (state.cash < notional) notional = state.cash;
-  if (notional < LEG_NOTIONAL) return null;
-  return { side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS };
+/**
+ * Has the ride fallen too far? True when a position is held and the
+ * equity marked on this bar sits at least BREAKER_DRAWDOWN_BPS under
+ * the peak marked so far. The comparison stays in integers — equity
+ * times the whole against peak times what is left after the fall — so
+ * no float ever gets a say in a trading decision.
+ */
+function breakerBlown(state: BarsState): boolean {
+  return (
+    heldQty(state) > 0n &&
+    peakEquity > 0n &&
+    state.equity * BPS_WHOLE <= peakEquity * (BPS_WHOLE - BREAKER_DRAWDOWN_BPS)
+  );
 }
 
-function sellLeg(state: BarsState): OrderInput | null {
-  const close = state.close(SYMBOL);
-  const pos = state.positions.get(SYMBOL);
-  if (close === null || pos === undefined || pos.qty <= 0n) return null;
-  const value = state.value(SYMBOL, pos.qty, close);
-  if (value <= SELL_ALL_BELOW) {
-    return { side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+/** Decide this bar's orders from the state the harness has folded in. */
+function decide(state: BarsState): OrderInput[] {
+  if (state.equity > peakEquity) peakEquity = state.equity;
+  if (state.warmingUp || breakerTripped) return [];
+
+  // Bars of the scored window only: warm-up batches sit before index 0.
+  const barIndex = state.seq - state.warmupBars;
+  const qty = heldQty(state);
+
+  // Circuit breaker first: a fifth of the peak gone ends the ride,
+  // whatever phase the schedule thinks it is in.
+  if (breakerBlown(state)) {
+    breakerTripped = true;
+    return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
   }
-  // Quantity worth SELL_CHUNK_VALUE at the latest close, capped at what is held.
-  let qty = (SELL_CHUNK_VALUE * 10_000_000n) / close;
-  if (qty > pos.qty) qty = pos.qty;
-  if (qty <= 0n) return null;
-  if (state.value(SYMBOL, qty, close) < LEG_NOTIONAL) {
-    // A chunk below the $50 minimum would be rejected; empty the position instead.
-    return { side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
-  }
-  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
-}
 
-function sellAll(state: BarsState): OrderInput | null {
-  const pos = state.positions.get(SYMBOL);
-  if (pos === undefined || pos.qty <= 0n) return null;
-  return { side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+  // Entry phase: one leg per bar while cash for a full leg remains.
+  if (barIndex < ENTRY_BARS) {
+    if (state.cash < LEG_NOTIONAL) return [];
+    return [
+      {
+        side: 'buy',
+        symbol: SYMBOL,
+        notional_quote_units: LEG_NOTIONAL,
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+      },
+    ];
+  }
+
+  // Exit phase: divide what is held by the exit bars still to come, so
+  // the slices stay even and nothing is stranded if a sell is refused.
+  if (barIndex >= WINDOW_BARS - EXIT_BARS && barIndex < LAST_BAR && qty > 0n) {
+    const barsLeft = BigInt(LAST_BAR - barIndex);
+    const slice = qty / barsLeft;
+    const sellQty = slice > 0n ? slice : qty;
+    return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+  }
+
+  // The long middle: hold.
+  return [];
 }
 
 await runBars({
-  onBatch(state, _batch: Batch) {
-    if (state.warmingUp) return [];
-    const barIndex = state.seq - state.warmupBars;
-    const close = state.close(SYMBOL);
-    if (close === null) return [];
-
-    // Bookkeeping from the account the harness just sent.
-    if (state.equity > peakEquity) peakEquity = state.equity;
-
-    // Catastrophe backstop: equity down 20% from its peak.
-    if (!halted && peakEquity > 0n && ((peakEquity - state.equity) * 10000n) / peakEquity >= DD_HALT_BPS) {
-      halted = true;
-      const order = sellAll(state);
-      return order !== null ? [order] : [];
-    }
-    if (halted) return [];
-
-    const windStart = TOTAL_BARS - 1 - WIND_DOWN_BARS;
-
-    // Past the expected end: the window is longer than assumed, so re-enter
-    // and hold; the harness flatten closes the position out.
-    if (barIndex >= TOTAL_BARS) {
-      if (legsNow(state) < TARGET_LEGS) {
-        const order = buyLeg(state);
-        if (order !== null) return [order];
-      }
-      return [];
-    }
-
-    // Wind-down: realise the position as legged sales over the last bars.
-    // Sell while anything is held, not just while a whole $50 leg remains:
-    // the last partial leg is sold whole (selling out is always allowed).
-    if (barIndex >= windStart) {
-      const pos = state.positions.get(SYMBOL);
-      if (pos !== undefined && pos.qty > 0n) {
-        const order = sellLeg(state);
-        if (order !== null) return [order];
-      }
-      return [];
-    }
-
-    // Entry phase: one $50 leg a bar. The bot is long-biased by design, so
-    // it buys through any early move; buying into a dip only lowers the
-    // average entry, and the legs are already spread over twenty bars.
-    if (barIndex < ENTRY_BARS) {
-      if (legsNow(state) < TARGET_LEGS) {
-        const order = buyLeg(state);
-        if (order !== null) return [order];
-      }
-      return [];
-    }
-
-    // Finish the entry if a leg was skipped or rejected (for example the
-    // weight cap after a sharp early fall): one leg a bar while cash allows.
-    if (barIndex < ENTRY_BARS + ENTRY_COMPLETION_BARS && legsNow(state) < TARGET_LEGS) {
-      const order = buyLeg(state);
-      if (order !== null) return [order];
-      return [];
-    }
-
-    return [];
-  },
+  onBatch: (state) => decide(state),
 });
